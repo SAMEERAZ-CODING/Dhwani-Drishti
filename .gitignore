@@ -1,21 +1,18 @@
-# Python
+# Python cache files
 __pycache__/
-*.pyc
+*.py[cod]
+
+# Virtual environments
 .venv/
 venv/
+backend/.venv*/
+frontend/.venv*/
 
-# Environment
+# Environment variables
 .env
+.env.*
 
-# Frontend
-node_modules/
-dist/
-build/
-
-# Mac
+# IDE and system files
 .DS_Store
-
-# IDE
 .vscode/
 .idea/
-backend/.venv*/
