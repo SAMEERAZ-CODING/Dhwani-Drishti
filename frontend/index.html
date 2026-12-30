@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Dhwani Drishti</title>
+<style>
+  /* One big tap target. Nothing here should need looking at. */
+  html, body { margin: 0; height: 100%; background: #0d0d0d; overflow: hidden; }
+  #tap {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px;
+    font-family: system-ui, sans-serif; color: #f2f2f2; text-align: center;
+    padding: 24px; user-select: none; -webkit-user-select: none;
+  }
+  #big { font-size: 30px; font-weight: 600; letter-spacing: .5px; }
+  #status { font-size: 17px; opacity: .75; max-width: 22em; line-height: 1.4; }
+  #hint { font-size: 14px; opacity: .45; }
+  video { position: fixed; width: 1px; height: 1px; opacity: 0; }
+  canvas { display: none; }
+</style>
+</head>
+<body>
+<div id="tap">
+  <div id="big">Dhwani Drishti</div>
+  <div id="status">Tap anywhere to start listening</div>
+  <div id="hint">Earphones on. Hold the phone at chest height.</div>
+</div>
+<video id="cam" playsinline muted autoplay></video>
+<canvas id="frame"></canvas>
+
+<script>
+// Change this if the backend runs somewhere else.
+const BACKEND = window.location.origin.includes("localhost")
+  ? "http://localhost:8000"
+  : window.location.origin;
+
+const CAPTURE_MS = 400;      // frames per second-ish; low on purpose
+const MAX_VOICES = 3;        // more than this turns into noise
+
+const video = document.getElementById("cam");
+const canvas = document.getElementById("frame");
+const ctx = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+const tapEl = document.getElementById("tap");
+
+let running = false;
+let timer = null;
+let audio = null;
+let voices = [];
+let busy = false;
+
+function say(text) {
+  statusEl.textContent = text;
+}
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: "environment", width: 640, height: 480 },
+    audio: false,
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+// --- sound ---------------------------------------------------------------
+// One voice = oscillator -> tremolo gain -> stereo panner -> speakers.
+// We keep them alive and just move them, so there are no clicks.
+
+function buildVoices() {
+  audio = new (window.AudioContext || window.webkitAudioContext)();
+  for (let i = 0; i < MAX_VOICES; i++) {
+    const osc = audio.createOscillator();
+    osc.type = "sine";
+
+    const gain = audio.createGain();
+    gain.gain.value = 0;
+
+    const panner = audio.createStereoPanner
+      ? audio.createStereoPanner()
+      : audio.createPanner();
+
+    const lfo = audio.createOscillator();
+    lfo.type = "sine";
+    const lfoDepth = audio.createGain();
+    lfoDepth.gain.value = 0;
+
+    osc.connect(gain);
+    gain.connect(panner);
+    panner.connect(audio.destination);
+    lfo.connect(lfoDepth);
+    lfoDepth.connect(gain.gain);   // this is what makes the pulse
+
+    osc.start();
+    lfo.start();
+    voices.push({ osc, gain, panner, lfo, lfoDepth });
+  }
+}
+
+function placeVoice(voice, obj) {
+  // left/right from where the box sits across the frame
+  const pan = Math.max(-1, Math.min(1, obj.x * 2 - 1));
+  if (voice.panner.pan) voice.panner.pan.value = pan;
+
+  // nearer = taller box in the frame = higher and faster
+  const nearness = Math.min(1, obj.h / 0.6);
+  voice.osc.frequency.value = 300 + 520 * nearness;
+  voice.lfo.frequency.value = 1.2 + 5.5 * nearness;
+
+  // bigger box = louder
+  const size = Math.min(1, obj.w * obj.h * 6);
+  voice.gain.gain.value = 0.05 + 0.14 * size;
+  voice.lfoDepth.gain.value = voice.gain.gain.value * 0.9;
+}
+
+function silenceAll() {
+  voices.forEach((v) => {
+    v.gain.gain.value = 0;
+    v.lfoDepth.gain.value = 0;
+  });
+}
+
+// --- talking to the backend ---------------------------------------------
+
+function grabFrame() {
+  const w = 320;
+  const h = Math.round((video.videoHeight / video.videoWidth) * w) || 240;
+  canvas.width = w;
+  canvas.height = h;
+  ctx.drawImage(video, 0, 0, w, h);
+  return new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.6));
+}
+
+async function postFrame(path, blob) {
+  const form = new FormData();
+  form.append("file", blob, "frame.jpg");
+  const r = await fetch(BACKEND + path, { method: "POST", body: form });
+  if (!r.ok) throw new Error("http " + r.status);
+  return r.json();
+}
+
+async function tick() {
+  if (!running || busy || !video.videoWidth) return;
+  busy = true;
+  try {
+    const blob = await grabFrame();
+    const data = await postFrame("/detect", blob);
+
+    // nearest three only, biggest first
+    const objs = (data.objects || [])
+      .slice()
+      .sort((a, b) => b.w * b.h - a.w * a.h)
+      .slice(0, MAX_VOICES);
+
+    objs.forEach((o, i) => placeVoice(voices[i], o));
+    for (let i = objs.length; i < MAX_VOICES; i++) {
+      voices[i].gain.gain.value = 0;
+      voices[i].lfoDepth.gain.value = 0;
+    }
+    say(objs.length ? "Hearing " + objs.length + " thing(s). Tap to name one." : "Clear ahead.");
+  } catch (e) {
+    say("Can't reach the server. Check the network.");
+  }
+  busy = false;
+}
+
+async function nameWhatIsAhead() {
+  try {
+    const blob = await grabFrame();
+    const data = await postFrame("/label", blob);
+    const text = data.label || "object ahead";
+    say(text);
+    if (window.speechSynthesis) {
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 1.05;
+      speechSynthesis.cancel();
+      speechSynthesis.speak(u);
+    }
+    if (navigator.vibrate) navigator.vibrate(40);
+  } catch (e) {
+    say("Couldn't fetch a label.");
+  }
+}
+
+// --- wiring --------------------------------------------------------------
+
+tapEl.addEventListener("click", async () => {
+  if (!running) {
+    try {
+      await startCamera();
+      buildVoices();
+      if (audio.state === "suspended") await audio.resume();
+      running = true;
+      timer = setInterval(tick, CAPTURE_MS);
+      say("Listening. Tap to name what's ahead.");
+    } catch (e) {
+      say("Camera blocked. Allow camera access and reload.");
+    }
+    return;
+  }
+  nameWhatIsAhead();
+});
+
+// stop the tones when the tab is hidden, nobody wants that in their pocket
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) silenceAll();
+});
+</script>
+</body>
+</html>
